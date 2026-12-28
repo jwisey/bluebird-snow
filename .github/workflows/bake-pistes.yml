@@ -71,13 +71,26 @@ jobs:
           path: alps-pistes.pmtiles
           retention-days: 14
 
-      - name: Publish to the 'pistes' release
+      # A published file is NEVER replaced: phones keep pieces of it under its address for good, and
+      # new bytes there make the runs vanish (28 Dec 2026). So each bake gets its own name, then
+      # latest.json points at it. The 'pistes' release is frozen for app 1.3.1 and earlier.
+      - name: Publish to the 'runs' release
         if: github.event_name == 'schedule' || inputs.publish
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: pistes
-          name: Alps piste + lift vector tiles
-          files: alps-pistes.pmtiles
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          R="${{ github.repository }}"
+          gh release view runs -R "$R" >/dev/null 2>&1 || gh release create runs -R "$R" --latest=false \
+            -t "Alps runs and lifts, one file per bake" -n "Never replace or delete a .pmtiles here: installed apps depend on each one. latest.json names the newest."
+          f="alps-pistes-$(date -u +%Y%m%d).pmtiles"
+          if gh release view runs -R "$R" --json assets -q '.assets[].name' | grep -qx "$f"; then
+            f="alps-pistes-$(date -u +%Y%m%d)-${{ github.run_id }}.pmtiles"
+          fi
+          cp alps-pistes.pmtiles "$f"
+          gh release upload runs "$f" -R "$R"
+          curl -sfL -o check.pmtiles "https://github.com/$R/releases/download/runs/$f"
+          cmp check.pmtiles "$f"
+          printf '{"file":"%s"}\n' "$f" > latest.json
+          gh release upload runs latest.json -R "$R" --clobber
 
       # GitHub switches a schedule off after 60 days without a commit, which is how the map got
       # stuck on 4 August. Enabling it again on each run restarts that clock.
