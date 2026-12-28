@@ -14,7 +14,9 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "23 3 * * 2"       # Tuesdays 03:23 UTC, away from the busy top of the hour
+    # Three chances a week for one bake (03:23 UTC Tue, Thu, Sat): some runners can't reach the map
+    # server, and a later run gets a different machine. The check job skips it when one is fresh.
+    - cron: "23 3 * * 2,4,6"
 
 permissions:
   contents: write
@@ -22,7 +24,24 @@ permissions:
   issues: write                # say so when it fails
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      due: ${{ steps.age.outputs.due }}
+    steps:
+      - id: age
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          due=true
+          if [ "${{ github.event_name }}" = schedule ]; then
+            last=$(gh release view runs -R "${{ github.repository }}" --json assets -q '[.assets[]|select(.name|endswith(".pmtiles"))|.createdAt]|max // ""' 2>/dev/null || true)
+            if [ -n "$last" ] && [ $(( $(date +%s) - $(date -d "$last" +%s) )) -lt $((5*86400)) ]; then due=false; fi
+          fi
+          echo "due=$due" | tee -a "$GITHUB_OUTPUT"
+
   bake:
+    needs: check
+    if: needs.check.outputs.due == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -91,6 +110,9 @@ jobs:
           cmp check.pmtiles "$f"
           printf '{"file":"%s"}\n' "$f" > latest.json
           gh release upload runs latest.json -R "$R" --clobber
+          for n in $(gh issue list -R "$R" --state open --search '"Run map update failed" in:title' --json number -q '.[].number'); do
+            gh issue close "$n" -R "$R" -c "Updated again: $f"
+          done
 
       # GitHub switches a schedule off after 60 days without a commit, which is how the map got
       # stuck on 4 August. Enabling it again on each run restarts that clock.

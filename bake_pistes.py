@@ -40,10 +40,12 @@ SELFTEST = os.environ.get("PISTE_SELFTEST") == "1"
 OUT = "alps-pistes.pmtiles"
 UA = "bluebird-piste-baker/2.0"
 
+# The main server answers a strip in seconds, so most tries go there. On 28 Dec 2026 the mirrors
+# timed out on a strip this size and overpass.osm.ch returned a broken replica, so it is gone.
 OVERPASS = [
     "https://overpass-api.de/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-    "https://overpass.osm.ch/api/interpreter",
 ]
 
 # The piste grades OSM uses, normalised. Anything unrecognised becomes "unknown" and is drawn
