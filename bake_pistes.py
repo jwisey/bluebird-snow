@@ -8,7 +8,7 @@ as `piste:type=downhill` ways carrying `piste:difficulty` - and the lifts as `ae
 That is the same data OpenSkiMap is built from, it is free, and it needs no key.
 
 Output: alps-pistes.pmtiles with two vector layers
-  pistes  - LineStrings, properties: difficulty (novice/easy/intermediate/advanced/expert),
+  pistes  - LineStrings, properties: difficulty (novice/easy/intermediate/advanced/expert/freeride),
             name, ref, gladed, lit
   lifts   - LineStrings, properties: kind (gondola/chair_lift/...), name
 
@@ -17,6 +17,7 @@ MapLibre overzooms the z14 tile, which for line geometry is visually identical a
 
 Env knobs:
   PISTE_MIN_ZOOM / PISTE_MAX_ZOOM   default 9 / 14
+  PISTE_NO_TILES=1                  fetch and check, write the GeoJSON, stop before tippecanoe
   PISTE_SELFTEST=1                  synthetic geometry, no network - exercises the whole
                                     GeoJSON -> tippecanoe -> pmtiles path offline
 """
@@ -24,19 +25,20 @@ import datetime
 import json, math, os, subprocess, sys, time, urllib.parse, urllib.request
 
 BBOX = (5.8, 43.5, 13.0, 48.0)          # lon_min, lat_min, lon_max, lat_max - matches bake_snow
-TILE = 0.5                              # degrees per Overpass query
-CACHE = ".osm-piste-cache"
+TILE = 0.5                              # degrees; the grid used to keep only areas near a resort
+# Longitude strips, one Overpass query each. This replaced 57 small tile queries (28 Dec 2026):
+# those took over two hours on a busy day and failed every monthly run from September on, while
+# five wide ones answer in seconds. No cache: every bake reads today's OpenStreetMap or fails.
+STRIPS = (5.8, 7.0, 9.0, 10.6, 11.8, 13.0)
+MAX_DATA_AGE_DAYS = 7                   # a replica further behind than this is not used
+MIN_RUNS, MIN_LIFTS = 25_000, 4_500     # far under today's counts; below them something broke
+MIN_RUNS_PER_RESORT = 5                 # within NEAR_KM of every resort in the app
+NEAR_KM = 10
 MIN_ZOOM = int(os.environ.get("PISTE_MIN_ZOOM", "9"))
 MAX_ZOOM = int(os.environ.get("PISTE_MAX_ZOOM", "14"))
 SELFTEST = os.environ.get("PISTE_SELFTEST") == "1"
 OUT = "alps-pistes.pmtiles"
-UA = "bluebird-piste-baker/1.0 (jacob.wise2@gmail.com)"
-
-# Tiles Overpass never gave us. A failed tile is a HOLE in the piste layer - a resort with
-# no runs drawn, indistinguishable from a resort that has none. Watching the terrain script
-# run showed 504s and 429s are routine on the public instances, so this is tracked and the
-# bake refuses to publish if too much is missing rather than shipping a map with gaps.
-FAILED = []
+UA = "bluebird-piste-baker/2.0"
 
 OVERPASS = [
     "https://overpass-api.de/api/interpreter",
@@ -54,7 +56,7 @@ LIFT_TYPES = {
 
 
 def run(cmd):
-    print("+", " ".join(cmd)); sys.stdout.flush()
+    print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
 
 
@@ -69,12 +71,6 @@ _TILES = None
 
 def tiles():
     """Only the tiles that can contain a run we will ever draw. Computed once.
-
-    The full bounding box is 135 tiles, and most of them are the Po plain, the Rhone valley
-    or the outskirts of Munich - flat ground with no pistes on it, each still costing a full
-    Overpass geometry query. The first real run spent three hours on that and was killed by
-    the job timeout before it wrote anything. Filtering to tiles near one of the 70 resorts
-    cuts it to about 57, which is what the terrain script has always fetched.
 
     The honest consequence: this layer covers the resorts the app knows about, not every
     piste in the Alps. Pan far enough from a resort and the runs stop.
@@ -99,7 +95,7 @@ def tiles():
                 skipped += 1
             lon += TILE
         lat += TILE
-    print(f"{len(out)} tiles to fetch, {skipped} skipped as having no resort within "
+    print(f"{len(out)} half-degree areas kept, {skipped} skipped as having no resort within "
           f"{NEAR_RESORT_DEG} degrees", flush=True)
     _TILES = out
     return out
@@ -116,24 +112,24 @@ def healthy(d):
     """
     stamp = (d.get("osm3s") or {}).get("timestamp_osm_base") or ""
     try:
-        datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        return True
+        at = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     except ValueError:
         return False
+    if at.tzinfo is None:
+        return False
+    return datetime.datetime.now(datetime.timezone.utc) - at < datetime.timedelta(days=MAX_DATA_AGE_DAYS)
 
 
-def fetch_tile(s, w, tries=4):
-    os.makedirs(CACHE, exist_ok=True)
-    path = os.path.join(CACHE, f"{s:.2f}_{w:.2f}.json")
-    if os.path.exists(path) and os.path.getsize(path) > 2:
-        with open(path) as f:
-            return json.load(f)
-    n, e = s + TILE, w + TILE
+def fetch_strip(w, e, tries=6):
+    """Every run and lift between two longitudes. Raises if no server gives a good answer: a
+    missing strip would publish resorts with no runs, which looks like resorts that have none."""
+    s, n = BBOX[1], BBOX[3]
     q = f"""
-[out:json][timeout:120];
+[out:json][timeout:150][maxsize:1000000000];
 (
   way["piste:type"="downhill"]({s},{w},{n},{e});
   way["aerialway"]({s},{w},{n},{e});
+  way["railway"="funicular"]({s},{w},{n},{e});
 );
 out geom tags;
 """
@@ -147,70 +143,75 @@ out geom tags;
             with urllib.request.urlopen(req, timeout=180) as r:
                 d = json.loads(r.read().decode())
             if not healthy(d):
-                raise RuntimeError(
-                    f"{url} answered 200 but from a broken replica "
-                    f"(timestamp_osm_base="
-                    f"{(d.get('osm3s') or {}).get('timestamp_osm_base')!r}, "
-                    f"{len(d.get('elements', []))} elements) - not caching it")
-            # Only validated answers reach the cache. A cached bad answer poisons every
-            # later run, which is worse than the original failure.
-            with open(path, "w") as f:
-                json.dump(d, f)
-            return d
+                raise RuntimeError(f"broken or out-of-date replica: {d.get('osm3s')}")
+            # Overpass reports running out of time or memory in "remark", with HTTP 200 and
+            # whatever it had so far.
+            if d.get("remark"):
+                raise RuntimeError(f"incomplete answer: {d['remark']}")
+            if not d.get("elements"):
+                raise RuntimeError("no elements")
+            return d["elements"]
         except Exception as ex:                                  # noqa: BLE001
             last = ex
-            wait = 10 * (attempt + 1)
-            print(f"    {type(ex).__name__}: {ex} - retrying in {wait}s", flush=True)
-            time.sleep(wait)
-    print(f"    GAVE UP on tile {s},{w}: {last}", flush=True)
-    FAILED.append((s, w))
-    return {"elements": []}
+            wait = 20 * 2 ** attempt                             # 20 s up to about 10 min
+            print(f"    {url}: {type(ex).__name__}: {ex} - waiting {wait}s", flush=True)
+            if attempt < tries - 1:
+                time.sleep(wait)
+    raise SystemExit(f"No good answer for longitudes {w} to {e} after {tries} tries ({last}). "
+                     "Nothing published; the live map stays as it was.")
 
 
 def normalise_difficulty(tags):
     d = (tags.get("piste:difficulty") or "").strip().lower()
+    # freeride / extreme are NOT "expert": they are ungroomed, ungraded terrain. They used to be
+    # folded into expert and so drew black like a groomed black run. Both now ship as "freeride";
+    # the app draws it grey and dashed, labelled "Freeride / ungraded".
     if d in ("freeride", "extreme"):
-        return "expert"
+        return "freeride"
     return d if d in DIFFICULTIES else "unknown"
 
 
+def lift_kind(tags):
+    """aerialway=* or railway=funicular (Metro Alpin, Les Arcs' Express: underground funiculars carry
+    skiers to the upper lifts and are not tagged aerialway). None = not a lift."""
+    if tags.get("aerialway") in LIFT_TYPES:
+        return tags["aerialway"]
+    if tags.get("railway") == "funicular":
+        return "funicular"
+    return None
+
+
+# Lifts OSM carries but whose own name says they no longer run, or are only planned.
+GONE_WORDS = ("stillgelegt", "abandoned", "disused", "außer betrieb", "progetto")
+
+
 def collect():
-    """-> (piste features, lift features). Deduped by OSM way id across overlapping tiles."""
+    """-> (piste features, lift features). Deduped by OSM way id across strips."""
     if SELFTEST:
         return synthetic()
+    keep = set(tiles())
     pistes, lifts, seen = [], [], set()
-    tl = tiles()
-    print(f"caching in {CACHE}/")
-    # The job is capped at 180 minutes and the tiling and upload still have to happen after
-    # this. Stop fetching at 120 so the run ends with a message naming the tiles it never
-    # got, rather than being killed silently three hours in with nothing written.
-    budget = float(os.environ.get("PISTE_FETCH_BUDGET_MIN", "120")) * 60
-    started = time.monotonic()
-    for i, (s, w) in enumerate(tl, 1):
-        if time.monotonic() - started > budget:
-            print(f"\nfetch budget of {budget/60:.0f} min spent at tile {i} of {len(tl)} - "
-                  f"stopping here rather than being killed mid-bake", flush=True)
-            FAILED.extend(tl[i - 1:])
-            break
+    for w, e in zip(STRIPS, STRIPS[1:]):
         t0 = time.monotonic()
-        d = fetch_tile(s, w)
-        got_p = got_l = 0
-        for el in d.get("elements", []):
-            if el.get("id") in seen:
-                continue
-            geom = el.get("geometry") or []
-            if len(geom) < 2:
+        els = fetch_strip(w, e)
+        for el in els:
+            geom = [p for p in el.get("geometry") or [] if p]
+            if el["id"] in seen or len(geom) < 2:
                 continue
             seen.add(el["id"])
+            if not any((math.floor(p["lat"] / TILE) * TILE, math.floor(p["lon"] / TILE) * TILE) in keep for p in geom):
+                continue
             tags = el.get("tags", {})
             coords = [[round(p["lon"], 5), round(p["lat"], 5)] for p in geom]
-            if tags.get("aerialway") in LIFT_TYPES:
+            kind = lift_kind(tags)
+            if kind:
+                if any(g in tags.get("name", "").lower() for g in GONE_WORDS):
+                    continue
                 lifts.append({
                     "type": "Feature",
                     "geometry": {"type": "LineString", "coordinates": coords},
-                    "properties": {"kind": tags["aerialway"], "name": tags.get("name", "")},
+                    "properties": {"kind": kind, "name": tags.get("name", "")},
                 })
-                got_l += 1
             elif tags.get("piste:type") == "downhill":
                 pistes.append({
                     "type": "Feature",
@@ -223,12 +224,30 @@ def collect():
                         "lit": 1 if tags.get("lit") == "yes" else 0,
                     },
                 })
-                got_p += 1
-        print(f"[{i}/{len(tl)}] {s:.1f},{w:.1f}  +{got_p} pistes +{got_l} lifts "
-              f"(running {len(pistes)}/{len(lifts)})  {time.monotonic() - t0:.0f}s"
-              f"  [{(time.monotonic() - started) / 60:.0f}/{budget / 60:.0f} min]", flush=True)
-        time.sleep(1.5)
+        print(f"{w} to {e}: {len(els)} ways in {time.monotonic() - t0:.0f}s "
+              f"(running {len(pistes)} runs, {len(lifts)} lifts)", flush=True)
+        time.sleep(3)
+    check(pistes, lifts)
     return pistes, lifts
+
+
+def check(pistes, lifts):
+    """Refuse to publish a map that has lost a lot, or any one resort."""
+    bad = []
+    if len(pistes) < MIN_RUNS:
+        bad.append(f"only {len(pistes)} runs (expected {MIN_RUNS} or more)")
+    if len(lifts) < MIN_LIFTS:
+        bad.append(f"only {len(lifts)} lifts (expected {MIN_LIFTS} or more)")
+    starts = [p["geometry"]["coordinates"][0] for p in pistes]
+    with open("resort_coords.json") as f:
+        for r in json.load(f):
+            kx, ky = 111.32 * math.cos(math.radians(r["lat"])), 111.13
+            n = sum(1 for lon, lat in starts
+                    if math.hypot((lon - r["lon"]) * kx, (lat - r["lat"]) * ky) <= NEAR_KM)
+            if n < MIN_RUNS_PER_RESORT:
+                bad.append(f"{r.get('id') or r.get('name')}: {n} runs within {NEAR_KM} km")
+    if bad:
+        raise SystemExit("Not publishing, the map looks wrong:\n  " + "\n  ".join(bad))
 
 
 def synthetic():
@@ -276,17 +295,6 @@ def main():
     for p in pistes:
         g = p["properties"]["difficulty"]
         by_grade[g] = by_grade.get(g, 0) + 1
-    if FAILED:
-        share = 100.0 * len(FAILED) / max(1, len(tiles()))
-        print(f"\n{len(FAILED)} of {len(tiles())} tiles failed ({share:.0f}%): {FAILED}")
-        if share > 5.0:
-            raise SystemExit(
-                "Too many tiles missing - that would publish a piste layer with holes in it, "
-                "where a resort with no runs drawn looks identical to a resort with none. "
-                "Re-run: the cache keeps everything already fetched, so it only retries the "
-                "gaps.")
-        print("  under the 5% threshold; continuing, but those areas will be sparse.")
-
     print(f"\n{len(pistes)} pistes, {len(lifts)} lifts")
     print("  by difficulty: " + ", ".join(f"{k} {v}" for k, v in sorted(by_grade.items())))
     unknown = by_grade.get("unknown", 0)
@@ -295,6 +303,8 @@ def main():
 
     write_geojson("pistes.geojson", pistes)
     write_geojson("lifts.geojson", lifts)
+    if os.environ.get("PISTE_NO_TILES") == "1":     # check the data without tippecanoe
+        return
 
     if os.path.exists(OUT):
         os.remove(OUT)
